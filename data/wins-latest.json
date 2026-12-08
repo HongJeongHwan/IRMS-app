@@ -1,8 +1,8 @@
 {
  "schema": "irms-wins-public/1",
  "key_id": "f7a26716790f5ff5",
- "package_id": "4910c8e57aabd23746837e52b19670a3ba3d470ee6945d7bd9d0fa36325ba547",
- "generated_at": "2026-12-07T08:00:23",
+ "package_id": "c3d52cf5a58a191a7eaa3a4bfd0d683e950641049f78c5a25dff6fc04581fec9",
+ "generated_at": "2026-12-08T13:32:00",
  "store_count": 14110,
  "groups": [
   {
@@ -20,8 +20,8 @@
   {
    "code": "L3",
    "first_draw_no": 520,
-   "last_draw_no": 1251,
-   "last_draw_date": "2026-11-21"
+   "last_draw_no": 1252,
+   "last_draw_date": "2026-11-28"
   },
   {
    "code": "P1",
@@ -42,11 +42,11 @@
    "last_draw_date": "2026-12-03"
   }
  ],
- "file": "irms-wins-4910c8e57aabd237.enc",
- "file_size": 1472398,
- "sha256": "9c56be688fbafd61efd5040e132f3af22c736c6eebbbd9ec66ce26938f6b55b3",
+ "file": "irms-wins-c3d52cf5a58a191a.enc",
+ "file_size": 1474219,
+ "sha256": "6cc6f7545e6429451775fa839d8cac779fd218a271ba11e10c2083f92c675a91",
  "signature": {
   "algorithm": "ECDSA_P256_SHA256",
-  "value": "MEUCIQD5z8vrNnIGEsYyROXVViiwzTz1xDjpblI9XZWu32WCBgIgCDmLB+C9R3ZdebSMk0aSM02SP3O5bI9gjTkrCCSJCoI="
+  "value": "MEUCIQDV1B1h+O6KFkCi7DkGn6bnLQ22W1V0/QI6MQa7wM6UlQIgbQPCrLJJS4ug5GUGJ8mXaATpTYzBR2KB0Rw7daZDIpY="
  }
 }
