@@ -1,7 +1,7 @@
 // REQ-875 서비스 워커 — 앱 파일을 미리 받아 두어 현장(인터넷이 약한 곳)에서도 열리게 한다.
 // 새 버전을 올리면 VERSION 이 바뀌어 새 워커가 「대기」 → 화면 띠 「새 버전이 있습니다 [새로 고침]」 → SKIP_WAITING → 다시 열림.
 // 당첨 자료(data/)와 제미나이는 캐시하지 않는다(늘 네트워크, 자료는 앱이 IndexedDB 에 암호문으로 둔다).
-const VERSION = '1.2.5';
+const VERSION = '1.2.8';
 // REQ-1114 P10: 시험버전(/IRMS-app/beta/)은 같은 출처라 캐시 이름을 따로 쓰고, 정식 워커는 /beta/ 아래를 건드리지 않는다
 // (정식 범위 /IRMS-app/ 이 /beta/ 를 품으므로 — 서로 캐시를 지우거나 정식 index.html 을 시험버전에 내주지 않게).
 const BETA = /\/beta\//.test(self.location.pathname);
