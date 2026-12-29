@@ -9,9 +9,18 @@ import * as G from './gemini.js';
 import * as DB from './db.js';
 import * as R from './records.js';
 import * as D from './device.js';
+import * as L from './applock.js';
+import * as I from './inspect.js';
+import * as P from './plan.js';
+import * as AV from './attendance-view.js';
+import * as BT from './beta.js';
+import { appInfo as resultAppInfo } from './result.js';
 import { VERSION, VERSION_CODE, DATA_BASE, SERVER_PUBLIC_KEY_BASE64, RECORD_PUBLIC_KEY_BASE64 } from './config.js';
 
 const $ = (id) => document.getElementById(id);
+// REQ-1114: 시험버전(/beta/)은 맨 위 data/·plan/ 을 쓴다.
+const WINS_BASE = BT.sharedBase(location.pathname, DATA_BASE);
+const PLAN_BASE = BT.sharedBase(location.pathname, './plan/');
 const nowSec = () => Math.floor(Date.now() / 1000);
 const NEED_KEY_MESSAGE = '처음 한 번 IRMS 화면의 자료 열쇠 QR을 [열쇠 QR 찍기]로 찍어 주세요';
 const KEY_CHANGED_MESSAGE = '자료 열쇠가 바뀌었습니다. IRMS 화면의 자료 열쇠 QR을 다시 찍어 주세요.';
@@ -55,6 +64,10 @@ const S = {
   deviceKey: null,     // REQ-896 {privateKey, publicKey, spki, fp, code}
   deviceKeyError: null,
   activation: null,    // 확인한 등록 QR JSON {u,c,d,e,i,n}
+  planKey: null,       // REQ-1105 P1 계획 풀기 열쇠 {privateKey, publicKey, spki}
+  fieldUser: false,    // REQ-1105 점검 탭(현장 사용자) — 서명된 계획 묶음 머리에서(P4), 기본 숨김
+  pinConfigured: false,
+  persisted: true,     // navigator.storage.persist() 결과
 };
 
 // ── 작은 도구 ──────────────────────────────────────────────────────────────────
@@ -78,12 +91,17 @@ function h(tag, attrs = {}, ...children) {
 const mount = (id, ...nodes) => { const el = $(id); el.replaceChildren(...nodes.flat().filter(Boolean)); };
 
 let toastTimer = null;
-function toast(msg) {
+/** 띠 알림. action = {label, onclick, ms} 이면 글자 단추 하나(REQ-1141 출퇴근 [되돌리기]). */
+function toast(msg, action = null) {
   const t = $('toast');
-  t.textContent = msg;
+  t.replaceChildren(h('span', { class: 'toast-text' }, msg));
+  if (action) {
+    t.append(h('button', { type: 'button', class: 'toast-action', onclick: () => { t.hidden = true; action.onclick(); } }, action.label));
+  }
+  t.classList.toggle('has-action', !!action);
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
+  toastTimer = setTimeout(() => { t.hidden = true; }, (action && action.ms) || 4000);
 }
 
 function showModal(title, ...body) {
@@ -148,7 +166,39 @@ function deviceLockBlock() {
       : h('p', { class: 'notice bad' }, S.deviceKeyError || '기기 열쇠를 만들지 못했습니다. iOS 16.4 이상 Safari 홈 화면 웹앱에서 열어 주세요.'),
     h('div', { class: 'btn-row' },
       h('button', { type: 'button', class: 'btn btn-primary', disabled: !S.deviceKey, onclick: () => openScanner('device') }, '등록 QR 찍기'),
-      h('button', { type: 'button', class: 'btn btn-small', onclick: () => openScanner() }, '열쇠 QR 다시 찍기')));
+      h('button', { type: 'button', class: 'btn btn-small', onclick: () => openScanner() }, '열쇠 QR 다시 찍기')),
+    // REQ-1105 P1(DEC-1101-5): PC 등록 ③ 에서 번호와 함께 올리는 작은 파일(기기 공개키 + 계획 풀기 공개키 + 서명, 비밀 아님)
+    h('div', { class: 'btn-row' },
+      h('button', { type: 'button', class: 'btn', disabled: !S.deviceKey || !S.planKey, onclick: sendRegistrationFile }, '휴대폰 등록 파일 보내기')));
+}
+
+/** 파일 하나를 공유 창(Web Share)으로, 안 되면 내려받기로. 돌려줌: 'shared' | 'downloaded' | 'cancelled'. */
+async function shareOrDownload(name, bytes, type) {
+  const file = new File([bytes], name, { type });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: name });
+      return 'shared';
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return 'cancelled';
+  }
+  const a = h('a', { href: URL.createObjectURL(file), download: name });
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  return 'downloaded';
+}
+
+async function sendRegistrationFile() {
+  if (!S.deviceKey || !S.planKey) return;
+  try {
+    const f = await D.registrationFile(S.deviceKey, S.planKey, R.isoLocal(Date.now()));
+    const how = await shareOrDownload(f.name, f.bytes, 'application/json');
+    if (how === 'cancelled') toast('보내기를 취소했습니다.');
+  } catch (e) {
+    toast(`휴대폰 등록 파일을 만들지 못했습니다: ${(e && e.message) || e}`);
+  }
 }
 
 const deviceStore = { get: (k) => DB.get('keys', k), put: (k, v) => DB.put('keys', k, v) };
@@ -248,7 +298,7 @@ async function downloadWins() {
   S.dataNoticeError = false;
   renderData();
   try {
-    const latest = await C.parseLatest(await fetchBytes(`${DATA_BASE}wins-latest.json`, C.MAX_LATEST_BYTES), S.pub);
+    const latest = await C.parseLatest(await fetchBytes(`${WINS_BASE}wins-latest.json`, C.MAX_LATEST_BYTES), S.pub);
     const stored = S.winsMeta;
     if (stored && S.data && stored.generatedAt >= latest.generatedAt) {
       S.dataNotice = `${ALREADY_CURRENT} (${W.summaryText(stored.summary)})`;
@@ -263,7 +313,7 @@ async function downloadWins() {
     }
     S.dataNotice = '당첨 자료를 받는 중…';
     renderData();
-    const blob = await fetchBytes(`${DATA_BASE}${latest.file}`, C.MAX_DATA_BYTES);
+    const blob = await fetchBytes(`${WINS_BASE}${latest.file}`, C.MAX_DATA_BYTES);
     await C.checkBlob(blob, latest);
     const plain = await C.decryptBundle(blob, key, latest.keyId, latest.packageId);
     const wins = await C.verifyWinsFile(plain, S.pub);
@@ -956,9 +1006,9 @@ async function saveRecord() {
   const files = {};
   for (const p of S.photos) files[p.file] = p.blob;
   const bytes = S.photos.reduce((s, p) => s + p.blob.size, 0) + JSON.stringify(record).length;
-  await DB.put('records', S.session.id, { id: S.session.id, record, files, sent: false, bytes });
-  const entries = (await DB.all('records')).map((e) => ({ id: e.id, sent: e.sent }));
-  for (const id of R.pruneIds(entries)) await DB.del('records', id);
+  await DB.putRecord({ id: S.session.id, record, files, sent: false, bytes });
+  const entries = (await DB.allRecords()).map((e) => ({ id: e.id, sent: e.sent }));
+  for (const id of R.pruneIds(entries)) await DB.deleteRecord(id);
   await refreshLog();
   return true;
 }
@@ -988,12 +1038,8 @@ async function nextStore() {
 }
 
 async function refreshLog() {
-  const list = await DB.all('records');
+  const list = await DB.allRecords();
   S.logEntries = list.sort((a, b) => (a.id < b.id ? 1 : -1));
-  const unsent = S.logEntries.filter((e) => !e.sent).length;
-  const badge = $('logBadge');
-  badge.hidden = unsent === 0;
-  badge.textContent = String(unsent);
   renderLog();
 }
 
@@ -1009,53 +1055,34 @@ function renderLog() {
   });
   mount('logArea',
     h('section', { class: 'card' },
-      h('h2', { class: 'card-title' }, '기록 보내기'),
+      h('h2', { class: 'card-title' }, '당첨 확인 기록'),
       h('p', { class: 'hint' }, '판매점마다 확인한 결과(판매점ID·사진·줄·판정)가 이 휴대폰에만 쌓입니다. [기록 보내기]를 누르면 안 보낸 기록을 zip 파일 하나(약 20MB까지)로 묶고 IRMS만 열 수 있게 암호화해 카카오톡·메일 등으로 보냅니다. 받은 파일은 PC 대시보드 [기록 파일 올리기]로 넣습니다.'),
       h('dl', { class: 'kv' }, h('dt', {}, '안 보낸 기록'), h('dd', {}, `${unsent.length}건`), h('dt', {}, '모든 기록'), h('dd', {}, `${S.logEntries.length}건 · ${(total / 1048576).toFixed(1)}MB`)),
-      h('button', { type: 'button', class: 'btn btn-primary btn-block', disabled: !unsent.length, onclick: exportLog }, `기록 보내기 (${unsent.length}건)`),
+      h('button', { type: 'button', class: 'btn btn-primary btn-block', disabled: !unsent.length, onclick: exportLog }, unsent.length ? `기록 보내기 (${unsent.length}건)` : '보낼 기록 없음'),
       h('p', { class: 'hint' }, '위치정보는 넣지 않습니다. 기록은 최근 200건까지 남고, 넘으면 보낸 기록부터 오래된 차례로 지웁니다.')),
     S.logEntries.length ? h('section', { class: 'card' }, h('h2', { class: 'card-title' }, '최근 기록'), h('ul', { class: 'list' }, items)) : null);
 }
 
 async function exportLog() {
   await saveRecord().catch(() => false);
-  const all = await DB.all('records');
+  const all = await DB.allRecords();
   const { chosen, remaining } = R.chooseForBundle(all);
   if (!chosen.length) { toast('보낼 기록이 없습니다.'); return; }
   const entries = [];
-  for (const e of chosen) {
-    const files = {};
-    for (const [name, blob] of Object.entries(e.files || {})) files[name] = new Uint8Array(await blob.arrayBuffer());
-    entries.push({ id: e.id, record: e.record, files });
-  }
+  for (const e of chosen) entries.push({ id: e.id, record: e.record, files: await DB.recordFiles(e.id) });
   let bundle;
   try {
-    bundle = await R.buildSealedBundle({ entries, remaining, device: S.device, app: appInfo(), user: S.binding ? B.bindingRecordJson(S.binding, nowSec()) : null, now: Date.now() }, RECORD_PUBLIC_KEY_BASE64, {}, S.deviceKey);
+    bundle = await R.buildSealedBundle({ entries, remaining, device: S.device, app: appInfo(), user: S.binding ? B.bindingRecordJson(S.binding, nowSec()) : null, now: Date.now() }, RECORD_PUBLIC_KEY_BASE64, {}, S.deviceKey, S.deviceKey ? S.planKey : null);
   } catch (e) {
     toast(e && e.message === R.NO_RECORD_KEY ? R.NO_RECORD_KEY : `기록을 암호화하지 못해 보내지 않았습니다: ${(e && e.message) || e}`);
     return;
   }
-  const file = new File([bundle.bytes], bundle.name, { type: 'application/zip' });
-  let shared = false;
-  try {
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file], title: bundle.name });
-      shared = true;
-    }
-  } catch (e) {
-    if (e && e.name === 'AbortError') { toast('보내기를 취소했습니다.'); return; }
-  }
-  if (!shared) {
-    const a = h('a', { href: URL.createObjectURL(file), download: bundle.name });
-    document.body.append(a);
-    a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
-  }
+  if (await shareOrDownload(bundle.name, bundle.bytes, 'application/zip') === 'cancelled') { toast('보내기를 취소했습니다.'); return; }
   showModal('보냈습니까?',
     h('p', {}, `${bundle.name} (${chosen.length}건${remaining ? `, 남은 기록 ${remaining}건은 다시 누르면 다음 묶음` : ''})`),
     h('div', { class: 'btn-row' },
       h('button', { type: 'button', class: 'btn btn-primary', onclick: async () => {
-        for (const e of chosen) { const cur = await DB.get('records', e.id); if (cur) { cur.sent = true; cur.sentAt = R.isoLocal(Date.now()); cur.bundle = bundle.name; await DB.put('records', e.id, cur); } }
+        for (const e of chosen) await DB.markRecordSent(e.id, { sentAt: R.isoLocal(Date.now()), bundle: bundle.name });
         closeModal();
         await refreshLog();
       } }, '보낸 것으로 표시'),
@@ -1114,6 +1141,7 @@ function renderSettings() {
       h('dl', { class: 'kv' }, h('dt', {}, '키'), h('dd', {}, S.gemini.key ? G.maskKey(S.gemini.key) : '없음'),
         h('dt', {}, '모델'), h('dd', {}, S.gemini.model || '처음 읽을 때 자동으로 고름'),
         h('dt', {}, '사진 보내기 안내'), h('dd', {}, S.gemini.ack ? '확인함' : h('button', { type: 'button', class: 'btn btn-text', onclick: askGeminiNotice }, '안내 보기·확인')))),
+    appLockCard(),
     h('section', { class: 'card' },
       h('h2', { class: 'card-title' }, '앱'),
       h('dl', { class: 'kv' }, h('dt', {}, '버전'), h('dd', {}, `웹앱 ${VERSION}`),
@@ -1173,6 +1201,334 @@ function applyUpdate() {
   else location.reload();
 }
 
+// ── 점검 기반(REQ-1105: P3 앱 잠금 · P8 홈 화면 앱에서만) ──────────────────────────
+// 점검 탭은 현장 사용자에게만 보인다. 그 값은 서명된 계획 묶음 머리에서 온다(P4가 확인 뒤 kv 'inspectField'에 둠) — 기본 숨김.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  phone: [['rect', { width: 14, height: 20, x: 5, y: 2, rx: 2 }], ['path', { d: 'M12 18h.01' }]],
+  share: [['path', { d: 'M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8' }], ['polyline', { points: '16 6 12 2 8 6' }], ['line', { x1: 12, x2: 12, y1: 2, y2: 15 }]],
+  plusSquare: [['rect', { width: 18, height: 18, x: 3, y: 3, rx: 2 }], ['path', { d: 'M8 12h8' }], ['path', { d: 'M12 8v8' }]],
+  alert: [['circle', { cx: 12, cy: 12, r: 10 }], ['line', { x1: 12, x2: 12, y1: 8, y2: 12 }], ['line', { x1: 12, x2: 12.01, y1: 16, y2: 16 }]],
+  lock: [['rect', { width: 18, height: 11, x: 3, y: 11, rx: 2 }], ['path', { d: 'M7 11V7a5 5 0 0 1 10 0v4' }]],
+  back: [['path', { d: 'm15 18-6-6 6-6' }]],
+  refresh: [['path', { d: 'M3 12a9 9 0 0 1 15-6.7L21 8' }], ['path', { d: 'M21 3v5h-5' }], ['path', { d: 'M21 12a9 9 0 0 1-15 6.7L3 16' }], ['path', { d: 'M8 16H3v5' }]],
+  inbox: [['polyline', { points: '22 12 16 12 14 15 10 15 8 12 2 12' }], ['path', { d: 'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z' }]],
+};
+function icon(name, cls = 'icon') {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of ICONS[name]) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    svg.append(el);
+  }
+  return svg;
+}
+
+const lockStore = { get: () => DB.kvGet(L.KV_KEY), set: (v) => DB.kvSet(L.KV_KEY, v) };
+const appLock = new L.AppLock(lockStore);
+
+function gate() {
+  return L.inspectionGate({ fieldUser: S.fieldUser, standalone: isStandalone(), pinConfigured: S.pinConfigured, unlocked: appLock.unlocked,
+    betaLocked: inspectBetaLocked() });
+}
+
+/** 숫자판 PIN 입력(② 모양). title 이 바뀌는 여러 단계(설정·확인)를 한 판으로. onPin(pin) 이 문구를 돌려주면 빨간 줄로 보이고 점을 비운다. */
+function pinPad({ title, onPin }) {
+  let pin = '';
+  let busy = false;
+  const dots = h('div', { class: 'pin-dots', 'aria-hidden': 'true' });
+  const titleEl = h('h2', { class: 'pin-title' }, title);
+  const msg = h('p', { class: 'pin-msg', role: 'alert' });
+  const drawDots = () => dots.replaceChildren(...Array.from({ length: L.PIN_LENGTH }, (_, i) => h('i', { class: i < pin.length ? 'on' : '' })));
+  const press = async (d) => {
+    if (busy) return;
+    if (d === 'back') { pin = pin.slice(0, -1); drawDots(); return; }
+    if (pin.length >= L.PIN_LENGTH) return;
+    pin += d;
+    drawDots();
+    if (pin.length === L.PIN_LENGTH) {
+      busy = true;
+      const done = pin;
+      pin = '';
+      const out = await onPin(done, api).catch((e) => (e && e.message) || String(e));
+      busy = false;
+      drawDots();
+      if (out) msg.textContent = out;
+    }
+  };
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'back'].map((k) => (k === ''
+    ? h('span', { class: 'pin-key-empty' })
+    : h('button', { type: 'button', class: 'pin-key', 'aria-label': k === 'back' ? '지우기' : k, onclick: () => { msg.textContent = ''; press(k); } }, k === 'back' ? icon('back') : k)));
+  const api = {
+    setTitle: (t) => { titleEl.textContent = t; },
+    setMessage: (t) => { msg.textContent = t || ''; },
+    setBusy: (b) => { busy = b; },
+  };
+  drawDots();
+  const el = h('div', { class: 'pin-pad' },
+    h('div', { class: 'empty-circle' }, icon('lock')), titleEl, dots, msg, h('div', { class: 'keypad' }, keys));
+  return { el, api };
+}
+
+/** PIN 설정(처음): 「PIN 설정」 → 「PIN 확인」. 끝나면 done(). */
+function pinSetupPad(done) {
+  let first = null;
+  return pinPad({
+    title: 'PIN 설정',
+    onPin: async (pin, api) => {
+      if (first === null) { first = pin; api.setTitle('PIN 확인'); return null; }
+      const a = first;
+      first = null;
+      api.setTitle('PIN 설정');
+      try {
+        await appLock.configure(a, pin);
+      } catch (e) {
+        return e instanceof L.PinError ? e.message : `PIN을 저장하지 못했습니다(${(e && e.message) || e})`;
+      }
+      S.pinConfigured = true;
+      done();
+      return null;
+    },
+  });
+}
+
+/** 앱 전체 잠금 화면(안드로이드처럼 PIN 이 있으면 열 때·5분 넘게 떠났다 오면). */
+async function showLockScreen() {
+  const screen = $('lockScreen');
+  if (!screen.hidden && screen.firstChild) return; // 이미 떠 있으면 다시 그리지 않는다(누르던 숫자를 잃지 않게)
+  const { el, api } = pinPad({
+    title: 'PIN 입력',
+    onPin: async (pin) => {
+      const r = await appLock.unlock(pin);
+      if (r.ok) { hideLockScreen(); return null; }
+      if (r.lockedMs) { startLockoutTicker(api); return L.lockedMessage(r.lockedMs); }
+      return L.wrongPinMessage(r.left);
+    },
+  });
+  screen.replaceChildren(el);
+  screen.hidden = false;
+  document.body.classList.add('locked');
+  if (await appLock.remainingLockout() > 0) startLockoutTicker(api);
+}
+
+let lockoutTimer = null;
+function startLockoutTicker(api) {
+  clearInterval(lockoutTimer);
+  const tick = async () => {
+    const left = await appLock.remainingLockout();
+    if (left <= 0) { clearInterval(lockoutTimer); api.setMessage(''); api.setBusy(false); return; }
+    api.setBusy(true);
+    api.setMessage(L.lockedMessage(left));
+  };
+  tick();
+  lockoutTimer = setInterval(tick, 1000);
+}
+
+function hideLockScreen() {
+  clearInterval(lockoutTimer);
+  $('lockScreen').hidden = true;
+  $('lockScreen').replaceChildren();
+  document.body.classList.remove('locked');
+  renderInspect();
+  renderSendTab();
+  renderTopAction();
+  renderSettings();
+}
+
+function warnBar(text) {
+  return h('div', { class: 'alert-bar alert-warn', role: 'status' }, icon('alert'), h('span', {}, text));
+}
+
+/** ⑭ 사파리 탭 — 홈 화면에 추가한 앱에서만 점검을 연다(세 단계, DEC-1101-28). */
+function homeOnlyView() {
+  return [
+    h('div', { class: 'empty-state' }, h('div', { class: 'empty-circle' }, icon('phone')), h('p', { class: 'empty-title' }, '홈 화면에 추가한 앱에서 엽니다')),
+    h('ol', { class: 'steps-card' },
+      h('li', {}, h('span', { class: 'step-no' }, '1'), h('span', { class: 'step-text' }, '사파리 아래 ', icon('share', 'icon icon-inline'), ' 누르기')),
+      h('li', {}, h('span', { class: 'step-no' }, '2'), h('span', { class: 'step-text' }, icon('plusSquare', 'icon icon-inline'), ' 홈 화면에 추가')),
+      h('li', {}, h('span', { class: 'step-no' }, '3'), h('span', { class: 'step-text' }, '홈 화면의 IRMS 아이콘으로 열기'))),
+    warnBar('홈 화면에서 앱을 지우면 휴대폰 안의 계획·보낼 것도 지워집니다'),
+  ];
+}
+
+/** REQ-1114 P10: 시험버전(/beta/)이면 등록 QR(또는 받은 묶음 머리) t=1 일 때만 점검 기능을 연다. */
+function inspectBetaLocked() {
+  const plan = I.state().plan;
+  return BT.betaLocked({ beta: BT.isBeta(), activation: S.activation, head: plan && plan.bundle ? plan.bundle.head : null });
+}
+function betaLockedView() {
+  return h('div', { class: 'empty-state' }, h('div', { class: 'empty-circle' }, icon('lock')), h('p', { class: 'empty-title' }, BT.LOCKED_TEXT));
+}
+
+function renderInspect() {
+  const g = gate();
+  const tab = document.querySelector('.tab[data-tab="inspect"]');
+  if (tab) tab.hidden = g === 'HIDDEN';
+  if (g === 'HIDDEN') {
+    if (!$('tab-inspect').hidden) switchTab('check');
+    $('inspectArea').replaceChildren();
+    return;
+  }
+  if (g === 'BETA_LOCKED') { mount('inspectArea', betaLockedView()); return; }
+  if (g === 'HOME_ONLY') { mount('inspectArea', homeOnlyView()); return; }
+  if (g === 'NEED_PIN') {
+    if ($('inspectArea').querySelector('.pin-pad')) return; // 다시 그리면 누르던 PIN 을 잃는다(조용히 받기가 끝나 다시 그릴 때)
+    mount('inspectArea', pinSetupPad(() => { renderInspectAll(); renderSettings(); }).el);
+    return;
+  }
+  if (g === 'LOCKED') { mount('inspectArea'); showLockScreen(); return; }
+  // OPEN — REQ-1110 ③ 점검 첫 화면(계획 받기·목록).
+  I.renderHome($('inspectArea'));
+}
+
+// ── REQ-1110 점검(P4~P7) — inspect.js 와 잇기 ────────────────────────────────────
+/**
+ * REQ-1366 B'(형식 2-1·4-1 v2): 저장된 자료 열쇠(keys 저장소, 열쇠 QR 로 넣은 것)마다 안쪽 열쇠·파일 이름.
+ * 이미 쓰는 휴대폰도 업데이트만으로 된다 — 자료 열쇠는 바깥 풀기에만 쓴다. 안쪽 열쇠는 자료 열쇠 id·번호·사용자 단위로 캐시(꺼낼 수 없음).
+ */
+async function planDataKeys() {
+  const code = S.deviceKey.code;
+  const u = S.activation.u;
+  const out = [];
+  for (const kid of (await DB.keys('keys')).filter(C.isKeyId)) {
+    try {
+      const dataKey = await DB.get('keys', kid);
+      const id = `plandk:${kid}:${code}:${u}`;
+      let dk = await DB.get('keys', id);
+      if (!dk) { dk = await P.deriveDataKeyLock(kid, u, code); await DB.put('keys', id, dk); }
+      out.push({ ...dk, dataKey });
+    } catch { /* 그 열쇠는 건너뜀 */ }
+  }
+  return out;
+}
+/** 등록된 휴대폰만 계획을 받는다(등록 QR 확인됨 + 계획 풀기 열쇠(A) 또는 저장된 자료 열쇠(B')). */
+function inspectRefreshCtx() {
+  if (!S.activation || !S.deviceKey || !S.pub) return null;
+  return { planKey: S.planKey, dataKeys: planDataKeys, server: S.pub, base: PLAN_BASE,
+    expect: { deviceCode: S.deviceKey.code, userId: S.activation.u, deviceId: Number.isInteger(S.activation.d) ? S.activation.d : null } };
+}
+function inspectSendCtx() {
+  if (!S.activation || !S.deviceKey) return null;
+  return { user: S.activation.u, deviceCode: S.deviceKey.code, app: resultAppInfo(`pwa-${VERSION}`, VERSION_CODE), recordPublicKeyB64: RECORD_PUBLIC_KEY_BASE64,
+    device: S.deviceKey, planKey: S.planKey };
+}
+
+let confirmResolve = null;
+function askYesNo(title, text) {
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+    modalCleanup = () => { if (confirmResolve) { const r = confirmResolve; confirmResolve = null; r(false); } };
+    showModal(title, h('p', { class: 'ix-sub2 ix-pre' }, text),
+      h('div', { class: 'btn-row' },
+        h('button', { type: 'button', class: 'btn', onclick: () => closeModal() }, '취소'),
+        h('button', { type: 'button', class: 'btn btn-primary', onclick: () => { const r = confirmResolve; confirmResolve = null; closeModal(); r(true); } }, '확인')));
+  });
+}
+
+/** 점검 탭·결과 보내기 탭을 보일지(6-1) — 받은 묶음이 있으면 그것으로, 없으면 REQ-1105 의 kv 표시. */
+async function syncInspectAccess() {
+  await I.reload();
+  const hasBundle = I.state().access && I.state().access.hasBundle;
+  S.fieldUser = hasBundle ? I.tabVisible() : (await DB.kvGet('inspectField', false)) === true;
+  if (hasBundle) await DB.kvSet('inspectField', S.fieldUser);
+}
+
+function renderTopAction() {
+  const btn = $('topAction');
+  const on = !$('tab-inspect').hidden && gate() === 'OPEN';
+  btn.hidden = !on;
+  if (!on) return;
+  btn.replaceChildren(I.isRefreshing() ? h('span', { class: 'spinner' }) : icon('refresh'), '새로 받기');
+  btn.disabled = I.isRefreshing();
+}
+
+function renderSendTab() {
+  const g = gate();
+  const tab = document.querySelector('.tab[data-tab="send"]');
+  if (tab) tab.hidden = g === 'HIDDEN';
+  const n = I.readyCount();
+  $('sendBadge').hidden = n === 0;
+  $('sendBadge').textContent = String(n);
+  if (g === 'HIDDEN') { if (!$('tab-send').hidden) switchTab('check'); return; }
+  if ($('tab-send').hidden) return;
+  if (g === 'BETA_LOCKED') { mount('sendArea', betaLockedView()); return; }
+  if (g === 'HOME_ONLY') { mount('sendArea', homeOnlyView()); return; }
+  if (g === 'NEED_PIN') {
+    if ($('sendArea').querySelector('.pin-pad')) return;
+    mount('sendArea', pinSetupPad(() => { renderInspectAll(); renderSettings(); }).el);
+    return;
+  }
+  if (g === 'LOCKED') { mount('sendArea'); showLockScreen(); return; }
+  I.renderSend($('sendArea'));
+}
+
+/** REQ-1141 「출퇴근」 탭 — 점검·결과 보내기 탭과 같은 문(현장 점검원·홈 화면 앱·PIN). */
+function renderAttendTab() {
+  const g = gate();
+  const tab = document.querySelector('.tab[data-tab="attend"]');
+  if (tab) tab.hidden = g === 'HIDDEN';
+  if (g === 'HIDDEN') { if (!$('tab-attend').hidden) switchTab('check'); $('attendArea').replaceChildren(); return; }
+  if ($('tab-attend').hidden) return;
+  if (g === 'BETA_LOCKED') { mount('attendArea', betaLockedView()); return; }
+  if (g === 'HOME_ONLY') { mount('attendArea', homeOnlyView()); return; }
+  if (g === 'NEED_PIN') {
+    if ($('attendArea').querySelector('.pin-pad')) return;
+    mount('attendArea', pinSetupPad(() => { renderInspectAll(); renderSettings(); }).el);
+    return;
+  }
+  if (g === 'LOCKED') { mount('attendArea'); showLockScreen(); return; }
+  AV.render($('attendArea'));
+}
+
+async function renderInspectAll() {
+  if (!S.ready) return; // 탭 단추에 손이 닿기 전(init 이 끝나기 전)에는 그리지 않는다
+  await syncInspectAccess();
+  await AV.reload();
+  renderInspect();
+  renderAttendTab();
+  renderSendTab();
+  renderTopAction();
+}
+
+/** 설정 › 앱 잠금(현장 사용자이거나 이미 PIN 이 있을 때만 보임). */
+function appLockCard() {
+  if (!S.fieldUser && !S.pinConfigured) return null;
+  const open = (title, pad) => { showModal(title, pad.el); };
+  const change = () => {
+    let cur = null;
+    let next = null;
+    const pad = pinPad({
+      title: '지금 PIN',
+      onPin: async (pin, api) => {
+        if (cur === null) { cur = pin; api.setTitle('새 PIN'); return null; }
+        if (next === null) { next = pin; api.setTitle('새 PIN 확인'); return null; }
+        const [a, b] = [cur, next];
+        cur = null; next = null;
+        api.setTitle('지금 PIN');
+        let r;
+        try { r = await appLock.change(a, b, pin); } catch (e) { return e instanceof L.PinError ? e.message : String(e); }
+        if (r.ok) { closeModal(); toast('PIN을 바꿨습니다.'); return null; }
+        if (r.lockedMs) { closeModal(); appLock.lock(); showLockScreen(); return null; }
+        return L.wrongPinMessage(r.left);
+      },
+    });
+    open('PIN 바꾸기', pad);
+  };
+  return h('section', { class: 'card' },
+    h('h2', { class: 'card-title' }, '앱 잠금'),
+    h('dl', { class: 'kv' },
+      h('dt', {}, 'PIN 잠금'), h('dd', {}, S.pinConfigured ? `켜짐 · ${L.INACTIVITY_MINUTES}분 지나면 잠김` : '꺼짐')),
+    h('div', { class: 'btn-row' }, S.pinConfigured
+      ? h('button', { type: 'button', class: 'btn', onclick: change }, 'PIN 바꾸기')
+      : h('button', { type: 'button', class: 'btn btn-primary', onclick: () => {
+        const pad = pinSetupPad(() => { closeModal(); renderInspectAll(); renderSettings(); });
+        open('앱 잠금', pad);
+      } }, 'PIN 설정')));
+}
+
 // ── 화면 전체 ──────────────────────────────────────────────────────────────────
 function isStandalone() {
   return navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
@@ -1207,14 +1563,20 @@ function renderAll() {
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach((t) => { const on = t.dataset.tab === name; t.classList.toggle('active', on); t.setAttribute('aria-selected', on ? 'true' : 'false'); });
-  for (const n of ['check', 'log', 'settings']) $(`tab-${n}`).hidden = n !== name;
-  if (name === 'log') refreshLog();
+  for (const n of ['inspect', 'attend', 'check', 'send', 'settings']) $(`tab-${n}`).hidden = n !== name;
+  $('topTitle').textContent = name === 'inspect' ? '점검' : name === 'attend' ? '출퇴근' : name === 'send' ? '결과 보내기' : '당첨 확인';
+  if (name === 'inspect') renderInspect();
+  if (name === 'attend') { renderAttendTab(); if (gate() === 'OPEN') AV.onOpen(); AV.reload().then(renderAttendTab).catch(() => {}); }
+  if (name === 'send') renderSendTab();
+  renderTopAction();
+  if (name === 'check') refreshLog(); // REQ-1116: 당첨 확인 기록(기록 보내기)은 당첨 확인 화면 맨 아래
   if (name === 'settings') renderSettings();
   window.scrollTo(0, 0);
 }
 
 async function init() {
   $('topVersion').textContent = `웹앱 ${VERSION}`;
+  if (BT.isBeta()) $('betaBar').hidden = false;
   registerWorker();
   renderInstallBar();
   try {
@@ -1229,7 +1591,22 @@ async function init() {
     mount('userCard', h('section', { class: 'card card-bad' }, h('p', { class: 'notice bad' }, '휴대폰 저장소를 열지 못했습니다. 개인정보 보호 브라우징을 끄고 다시 열어 주세요.')));
     return;
   }
-  DB.askPersist();
+  try { await DB.migrateRecords(); } catch { /* 옛 기록은 그대로 남고 다음에 다시 옮긴다 */ }
+  DB.askPersist().then((ok) => { S.persisted = ok; renderInspectAll(); });
+  I.init({
+    toast, confirm: askYesNo, share: shareOrDownload, now: () => new Date(),
+    persisted: () => S.persisted, refreshCtx: inspectRefreshCtx, sendCtx: inspectSendCtx,
+    sheet: (title, ...nodes) => showModal(title, ...nodes), closeSheet: () => closeModal(),
+    onChange: () => { renderInspectAll(); },
+  });
+  AV.init({
+    toast, now: () => new Date(), sheet: (title, ...nodes) => showModal(title, ...nodes), closeSheet: () => closeModal(),
+    onChange: () => { renderInspectAll(); }, planLine: (day) => I.planLine(day), geo: () => (navigator.geolocation || null),
+  });
+  try { await AV.reload(); } catch { /* 처음 — 빈 책 */ }
+  try { await syncInspectAccess(); } catch { S.fieldUser = (await DB.kvGet('inspectField', false)) === true; }
+  S.pinConfigured = await appLock.isConfigured();
+  if (S.pinConfigured) showLockScreen();
   S.device = await DB.kvGet('deviceId');
   if (!S.device || !/^[0-9a-f]{8}$/.test(S.device)) { S.device = R.randomHex(4); await DB.kvSet('deviceId', S.device); }
   const compact = await DB.kvGet('binding');
@@ -1241,6 +1618,7 @@ async function init() {
     S.deviceKey = null;
     S.deviceKeyError = `기기 열쇠를 만들지 못했습니다(${(e && e.message) || e}). iOS 16.4 이상 Safari 홈 화면 웹앱에서 열어 주세요.`;
   }
+  try { S.planKey = await D.ensurePlanKey(deviceStore); } catch { S.planKey = null; }
   await loadActivation();
   await evaluateBinding();
   await loadGemini();
@@ -1258,15 +1636,24 @@ async function init() {
   $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal(); });
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
   document.addEventListener('visibilitychange', async () => {
-    if (document.visibilityState === 'hidden') { saveRecord().catch(() => {}); return; }
+    if (document.visibilityState === 'hidden') { saveRecord().catch(() => {}); appLock.onBackgrounded().catch(() => {}); return; }
+    if (S.pinConfigured && $('lockScreen').hidden && await appLock.onForegrounded().catch(() => false)) showLockScreen();
     const before = S.view.blocked;
     await evaluateBinding();
     if (before !== S.view.blocked) { await loadStoredWins(); renderAll(); } else renderUser();
     if (S.swReg) S.swReg.update().catch(() => {});
+    if (inspectRefreshCtx() && navigator.onLine !== false) I.refresh({ quiet: true }).catch(() => {});
   });
 
   renderAll();
+  renderInspect();
+  renderAttendTab();
+  renderSendTab();
+  $('topAction').addEventListener('click', () => { I.refresh(); });
+  S.ready = true;
   await refreshLog();
+  // 6-1 ① 조용히 받기 — 등록된 휴대폰은 열 때(6시간에 한 번) 자기 계획 파일을 받아 본다(탭이 숨어 있어도).
+  if (inspectRefreshCtx() && navigator.onLine !== false) I.refresh({ quiet: true }).catch(() => {});
   if (!S.view.blocked && S.winsMeta && S.data && navigator.onLine !== false) {
     // 하루 한 번 새 자료가 있는지 조용히 본다(안드로이드 앱의 하루 한 번 확인과 같은 뜻).
     const last = await DB.kvGet('lastWinsCheck', 0);

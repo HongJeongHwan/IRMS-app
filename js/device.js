@@ -94,8 +94,62 @@ export async function signEnvelope(privateKey, envelope) {
   return new Uint8Array(await subtle.sign(SIGN, privateKey, envelope));
 }
 
-/** irms-device.json 바이트. device = {privateKey, spki, fp, code}. */
-export async function deviceFile(device, envelope) {
+/**
+ * irms-device.json 바이트. device = {privateKey, spki, fp, code}.
+ * REQ-1105 P1: [planKey] = ensurePlanKey 결과가 있으면 planKey(SPKI base64)·planKeySig(r‖s base64) 두 칸을 더한다
+ * (REQ-1101-format-plan-bundle.md 3장 — 이미 등록된 휴대폰의 공개키를 기록 파일로 채움). 없으면 지금과 똑같다.
+ */
+export async function deviceFile(device, envelope, planKey = null) {
   const sig = await signEnvelope(device.privateKey, envelope);
-  return C.utf8(JSON.stringify({ v: 1, fp: device.fp, code: device.code, spki: C.b64Encode(device.spki), sig: C.b64Encode(sig) }));
+  const body = { v: 1, fp: device.fp, code: device.code, spki: C.b64Encode(device.spki), sig: C.b64Encode(sig) };
+  if (planKey) {
+    body.planKey = C.b64Encode(planKey.spki);
+    body.planKeySig = C.b64Encode(await signPlanKey(device.privateKey, planKey.spki));
+  }
+  return C.utf8(JSON.stringify(body));
+}
+
+// ── REQ-1105 P1 계획 풀기 열쇠(DEC-1101-3, 로직 설계 3-2·7-3) ──────────────────────
+// 서명 열쇠와 따로 꺼낼 수 없는 ECDH P-256 한 쌍을 IndexedDB 에 둔다. 공개키만 SPKI 로 내보내
+// 「휴대폰 등록 파일」과 보내는 파일의 irms-device.json 에 싣는다(개인키는 브라우저 밖으로 못 나감).
+export const PLAN_KEY_STORE_ID = 'plan';   // keys 저장소: {privateKey, publicKey}
+const ECDH_P256 = { name: 'ECDH', namedCurve: 'P-256' };
+
+/** 계획 풀기 열쇠를 꺼내거나 처음이면 만든다 → {privateKey, publicKey, spki}. store = {get(id), put(id, value)}. */
+export async function ensurePlanKey(store) {
+  let pair = await store.get(PLAN_KEY_STORE_ID);
+  if (!pair || !pair.privateKey || !pair.publicKey) {
+    const made = await subtle.generateKey(ECDH_P256, false, ['deriveBits']);
+    pair = { privateKey: made.privateKey, publicKey: made.publicKey };
+    await store.put(PLAN_KEY_STORE_ID, pair);
+  }
+  return { ...pair, spki: new Uint8Array(await subtle.exportKey('spki', pair.publicKey)) };
+}
+
+// 형식: docs/ai/tasks/REQ-1101-format-plan-bundle.md 1~3장(서버 modules/common/plan_envelope.py, 시험 자료 tests/fixtures/req1101/vectors.json).
+export const PLAN_KEY_SIG_INFO = 'irms-plan-key-v1';
+export const PLAN_NAME_INFO = 'irms-plan-name-v1';
+export const REGISTRATION_FORMAT = 'irms-device-registration';
+export const PLATFORM = 'ios-pwa';
+
+const concat = (a, b) => { const out = new Uint8Array(a.length + b.length); out.set(a, 0); out.set(b, a.length); return out; };
+
+/** 계획 풀기 공개키 id = SHA-256(SPKI) hex 앞 16글자. */
+export const planKeyId = async (spki) => (await C.sha256Hex(spki)).slice(0, 16);
+
+/** 공개 저장소 파일 이름 = SHA-256("irms-plan-name-v1" ‖ SPKI) hex 앞 32글자 + ".enc". */
+export const planFileName = async (spki) => `${(await C.sha256Hex(concat(C.utf8(PLAN_NAME_INFO), spki))).slice(0, 32)}.enc`;
+
+/** 기기 서명 열쇠로 「"irms-plan-key-v1" ‖ 계획 풀기 공개키 SPKI」 서명 → r‖s 64바이트. */
+export async function signPlanKey(devicePrivateKey, planSpki) {
+  return new Uint8Array(await subtle.sign(SIGN, devicePrivateKey, concat(C.utf8(PLAN_KEY_SIG_INFO), planSpki)));
+}
+
+/** 「휴대폰 등록 파일」(irms-device-registration v1) → {name, bytes}. created = 휴대폰 시각 글자(참고만). */
+export async function registrationFile(device, planKey, created) {
+  const body = {
+    format: REGISTRATION_FORMAT, v: 1, code: device.code, spki: C.b64Encode(device.spki), planKey: C.b64Encode(planKey.spki),
+    planKeySig: C.b64Encode(await signPlanKey(device.privateKey, planKey.spki)), platform: PLATFORM, created,
+  };
+  return { name: `IRMS-device-${device.code}.json`, bytes: C.utf8(JSON.stringify(body)) };
 }

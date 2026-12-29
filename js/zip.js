@@ -22,8 +22,12 @@ function dosTime(date) {
   return [time & 0xffff, day & 0xffff];
 }
 
-/** files = [{name, data: Uint8Array}] → zip 바이트(Uint8Array). 이름은 UTF-8(플래그 11). */
-export function buildZip(files, date = new Date()) {
+/**
+ * files = [{name, data: Uint8Array}] → zip 바이트(Uint8Array). 이름은 UTF-8(플래그 11).
+ * REQ-1110: [python]=true 면 파이썬 zipfile(ZIP_STORED, ZipInfo)과 같은 바이트 — ASCII 이름은 플래그 0, 바깥 속성 0o600<<16
+ * (점검 결과 파일 시험 자료 tests/fixtures/req1101/result_vectors.json 의 innerZipB64 와 바이트를 맞춘다).
+ */
+export function buildZip(files, date = new Date(), { python = false } = {}) {
   const enc = new TextEncoder();
   const [time, day] = dosTime(date);
   const locals = [];
@@ -32,11 +36,12 @@ export function buildZip(files, date = new Date()) {
   for (const f of files) {
     const name = enc.encode(f.name);
     const data = f.data;
+    const flags = python && !/[^\x00-\x7f]/.test(f.name) ? 0 : 0x0800;
     const crc = crc32(data);
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true);
     local.setUint16(4, 20, true);
-    local.setUint16(6, 0x0800, true);
+    local.setUint16(6, flags, true);
     local.setUint16(8, 0, true);
     local.setUint16(10, time, true);
     local.setUint16(12, day, true);
@@ -50,7 +55,8 @@ export function buildZip(files, date = new Date()) {
     central.setUint32(0, 0x02014b50, true);
     central.setUint16(4, 20, true);
     central.setUint16(6, 20, true);
-    central.setUint16(8, 0x0800, true);
+    central.setUint16(8, flags, true);
+    if (python) central.setUint32(38, 0o600 << 16, true);
     central.setUint16(10, 0, true);
     central.setUint16(12, time, true);
     central.setUint16(14, day, true);

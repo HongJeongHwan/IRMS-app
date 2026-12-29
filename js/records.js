@@ -111,15 +111,16 @@ export const NO_RECORD_KEY = '기록 암호화 공개키가 웹앱 설정에 없
  * 보내는 파일(REQ-889) — buildBundle 의 묶음 zip 을 IRMS 기록 공개키로 싼 봉투를 zip 에 넣는다.
  * REQ-896: [device] = {privateKey, spki, fp, code}(device.js ensureDeviceKey) 가 있으면 두 번째 항목 irms-device.json(봉투 바이트 기기 서명).
  * 이름은 묶음과 같다(IRMS-wins-log-<기기>-<시각>.zip). 평문 묶음은 밖으로 내보내지 않는다.
+ * REQ-1105 P1: [planKey] = 계획 풀기 열쇠가 있으면 irms-device.json 에 그 공개키·서명을 싣는다.
  * [fixed] = {ephemeralJwk, iv} 는 시험에서만.
  */
-export async function buildSealedBundle(args, recordPublicKeyB64, fixed = {}, device = null) {
+export async function buildSealedBundle(args, recordPublicKeyB64, fixed = {}, device = null, planKey = null) {
   if (!recordPublicKeyB64) throw new Error(NO_RECORD_KEY);
   const plain = buildBundle(args);
   const user = args.user && Number.isInteger(args.user.id) ? args.user.id : null;
   const envelope = await sealRecord(plain.bytes, recordPublicKeyB64, { user, created: isoLocal(args.now), name: plain.name }, fixed);
   const files = [{ name: RECORD_INNER_NAME, data: envelope }];
-  if (device) files.push({ name: DEVICE_FILE_NAME, data: await deviceFile(device, envelope) });
+  if (device) files.push({ name: DEVICE_FILE_NAME, data: await deviceFile(device, envelope, planKey) });
   return { name: plain.name, bytes: buildZip(files, new Date(args.now)) };
 }
 

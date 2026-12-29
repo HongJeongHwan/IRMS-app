@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#1d4f91">
+<meta name="theme-color" content="#3B83E2">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="당첨 확인">
 <meta name="format-detection" content="telephone=no">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://generativelanguage.googleapis.com; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
@@ -15,12 +15,16 @@
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="inspect.css">
 </head>
 <body>
 <header class="topbar">
-  <h1>당첨 확인</h1>
+  <h1 id="topTitle">당첨 확인</h1>
   <span id="topVersion" class="topbar-version"></span>
+  <button type="button" id="topAction" class="ix-topbtn" hidden></button>
 </header>
+
+<div id="betaBar" class="beta-bar" role="status" hidden>시험버전</div>
 
 <div id="updateBar" class="update-bar" hidden>
   <span>새 버전이 있습니다</span>
@@ -30,6 +34,14 @@
 <div id="installBar" class="install-bar" hidden></div>
 
 <main id="main">
+  <section id="tab-inspect" class="tab-panel" hidden>
+    <div id="inspectArea"></div>
+  </section>
+
+  <section id="tab-attend" class="tab-panel" hidden>
+    <div id="attendArea"></div>
+  </section>
+
   <section id="tab-check" class="tab-panel">
     <div id="userCard"></div>
     <div id="dataCard"></div>
@@ -84,11 +96,14 @@
         <button type="button" id="nextStore" class="btn btn-block">다른 판매점 확인</button>
       </div>
     </div>
-  </section>
-
-  <section id="tab-log" class="tab-panel" hidden>
+    <!-- REQ-1116 DEC-1101-36-2: 당첨 확인 기록(기록 보내기)은 안드로이드 WinLogCard 처럼 당첨 확인 화면 맨 아래. checkBody 밖이라 막혀도 보낼 수 있다 -->
     <div id="logArea"></div>
   </section>
+
+  <section id="tab-send" class="tab-panel" hidden>
+    <div id="sendArea"></div>
+  </section>
+
 
   <section id="tab-settings" class="tab-panel" hidden>
     <div id="settingsArea"></div>
@@ -96,9 +111,11 @@
 </main>
 
 <nav class="tabbar" role="tablist">
-  <button type="button" role="tab" data-tab="check" class="tab active" aria-selected="true">당첨 확인</button>
-  <button type="button" role="tab" data-tab="log" class="tab" aria-selected="false">기록 보내기<span id="logBadge" class="tab-badge" hidden></span></button>
-  <button type="button" role="tab" data-tab="settings" class="tab" aria-selected="false">설정</button>
+  <button type="button" role="tab" data-tab="inspect" class="tab" aria-selected="false" hidden><span class="tab-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m9 14 2 2 4-4"/></svg></span>점검</button>
+  <button type="button" role="tab" data-tab="attend" class="tab" aria-selected="false" hidden><span class="tab-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>출퇴근</button>
+  <button type="button" role="tab" data-tab="check" class="tab active" aria-selected="true"><span class="tab-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/></svg></span>당첨 확인</button>
+  <button type="button" role="tab" data-tab="send" class="tab" aria-selected="false" hidden><span class="tab-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg><span id="sendBadge" class="tab-badge" hidden></span></span>결과 보내기</button>
+  <button type="button" role="tab" data-tab="settings" class="tab" aria-selected="false"><span class="tab-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/></svg></span>설정</button>
 </nav>
 
 <div id="modal" class="modal" hidden>
@@ -112,6 +129,8 @@
   <div class="viewer-scroll" id="viewerScroll"><img id="viewerImg" alt="당첨 기록 사진"></div>
   <button type="button" id="viewerClose" class="btn btn-small viewer-close">닫기</button>
 </div>
+
+<div id="lockScreen" class="lock-screen" hidden></div>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
